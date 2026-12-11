@@ -1,174 +1,119 @@
-<p align="center">
-  <img src="assets/hero.jpg" alt="Confabulation Scaling" width="900">
+# Confabulation Scaling
+
+<p>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
+  <img src="https://img.shields.io/badge/python-3.10%2B-blue.svg" alt="Python 3.10 or later">
+  <a href="https://automate-capture.github.io/confabulation-scaling/"><img src="https://img.shields.io/badge/docs-site-blue.svg" alt="Documentation"></a>
 </p>
 
-<h1 align="center">Confabulation Scaling</h1>
+Confabulation Scaling is a set of Python tools for fitting a curve that relates how well a language model recalls real references to the model's size and to how common the topic is.
+
+**Status:** an experimental implementation, installed from source. The pieces are tested only on synthetic data and mocked responses (21 test functions in `tests/`). The repository contains no measurements of any real language model and no trained or fitted result.
 
 <p align="center">
-  <strong>Predict LLM factual recall errors via scaling laws.</strong>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/figures/pipeline-dark.svg">
+    <img src="docs/assets/figures/pipeline-light.svg" alt="Two measurements feed one fit. For a topic, CorpusFrequencyEstimator looks up how often it appears in a small corpus. A reference written by the language model being tested is scored by ReferenceOracle against CrossRef and Semantic Scholar. Records of model size, topic frequency and score are fitted by SigmoidScalingLaw, which then predicts recall for sizes and frequencies not measured." width="792">
+  </picture>
 </p>
 
-<p align="center">
-  <a href="https://github.com/Automate-Capture/confabulation-scaling/blob/master/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License"></a>
-  <a href="https://github.com/Automate-Capture/confabulation-scaling"><img src="https://img.shields.io/badge/python->=3.10-brightgreen.svg" alt="Python"></a>
-  <a href="https://github.com/Automate-Capture/confabulation-scaling"><img src="https://img.shields.io/badge/tests-999-blue.svg" alt="Tests"></a>
-</p>
+Language models sometimes cite papers that do not exist. The idea is that this should depend on two things you can measure: how many parameters the model has, and how often the topic appears in text. The code supplies three parts: a frequency estimate for a topic from a small corpus index (`CorpusFrequencyEstimator`, built with `CorpusDownloader` and `IndexBuilder`), a check of whether a reference exists (`ReferenceOracle`), and a fit of `recall = sigmoid(alpha * log10(params) + beta * log10(frequency + 1) + gamma)` (`SigmoidScalingLaw`). What the package does not contain is the step that asks a model for references: you provide the model's output and its size.
 
----
-
-Confabulation Scaling implements a predictive scaling law for Large Language Model reference recall, jointly modeling topic frequency and model parameter count via a calibrated sigmoid function. This package enables researchers to estimate the probability that an LLM will generate factually accurate citations for a given topic at a specific model scale.
-
-The core insight is that LLM factual recall follows a predictable pattern: citation accuracy improves sigmoidally with model capacity, and this relationship is modulated by document frequency in the training corpus. By fitting this joint scaling law on empirical data, you can forecast recall performance across untested parameter regimes.
-
----
-
-## Quick Start
+## Install
 
 ```bash
-pip install confabulation_scaling
+git clone https://github.com/Automate-Capture/confabulation-scaling.git
+cd confabulation-scaling
+pip install .
+pip install scipy python-Levenshtein
 ```
 
+The repository is `confabulation-scaling`; the Python package is `confabulation_scaling`. Python 3.10 or later. `pyproject.toml` declares only NumPy and requests, but `sigmoid_fitter.py` imports SciPy and `oracle.py` imports `Levenshtein` (from `python-Levenshtein`), so the second line is needed for those two modules.
+
+## Try it
+
+Fit the curve. The records below are **synthetic**: they were generated from a known formula (alpha 2.0, beta 1.5, gamma -22), so the fit recovers those numbers and says nothing about real models. Each record needs `param_count`, `doc_freq_raw` (documents per million) and `recall_score` (0 to 1), and at least three records are needed because there are three coefficients.
+
 ```python
+import math
+
+from confabulation_scaling.sigmoid_fitter import SigmoidScalingLaw
+
+records = []
+for params in [1e9, 7e9, 70e9, 175e9]:
+    for freq in [1, 10, 100, 1000]:
+        z = 2.0 * math.log10(params) + 1.5 * math.log10(freq + 1) - 22.0
+        records.append({"param_count": params, "doc_freq_raw": freq, "recall_score": 1 / (1 + math.exp(-z))})
+
+law = SigmoidScalingLaw()
+print(law.fit(records))                                   # {'alpha': 2.0..., 'beta': 1.5..., 'gamma': -22.0...}
+print(law.predict(param_count=30e9, doc_freq_raw=75.0))   # about 0.86
+print(law.predict_with_ci(param_count=1e12, doc_freq_raw=75.0))  # {'prediction': ..., 'ci_lower': ..., 'ci_upper': ...}
+```
+
+Estimate how common a topic is. There is no index in the repository (`src/confabulation_scaling/data/` is empty), so build one first. Downloading calls the Semantic Scholar and Wikipedia web APIs and is slow for large `n`:
+
+```python
+from pathlib import Path
+
 from confabulation_scaling.corpus import CorpusFrequencyEstimator
-from confabulation_scaling.sigmoid_fitter import SigmoidFitter
-
-# Estimate how frequently a topic appears in the corpus
-estimator = CorpusFrequencyEstimator()
-freq = estimator.estimate("transformer architecture")  # Returns log10 frequency
-
-# Fit scaling law and predict recall at new parameter counts
-fitter = SigmoidFitter()
-model = fitter.fit(records=[...])  # List of {param_count, doc_freq_raw, recall} dicts
-prediction = fitter.predict(param_count=70e9, doc_freq_raw=100.0)
-```
-
-## What Can You Do?
-
-### Estimate Topic Frequency
-Measure how often a topic appears in your training corpus using the `CorpusFrequencyEstimator`:
-
-```python
-from confabulation_scaling.corpus import CorpusFrequencyEstimator
-
-estimator = CorpusFrequencyEstimator()
-log_frequency = estimator.estimate("quantum computing")
-```
-
-### Download Reference Data
-Fetch Wikipedia and arXiv abstracts to build your corpus index:
-
-```python
-from confabulation_scaling.data_downloader import DataDownloader
-
-downloader = DataDownloader()
-arxiv_path = downloader.fetch_arxiv_abstracts(n=50000)
-wiki_path = downloader.fetch_wikipedia_sample(n=10000)
-```
-
-### Build and Query an Index
-Construct a frequency index from your corpus:
-
-```python
+from confabulation_scaling.data_downloader import CorpusDownloader
 from confabulation_scaling.index_builder import IndexBuilder
 
+downloader = CorpusDownloader()                      # caches under ~/.cache/confabulation_scaling/
+abstracts = downloader.fetch_arxiv_abstracts(n=500)  # paper abstracts found through Semantic Scholar search
+wiki = downloader.fetch_wikipedia_sample(n=200)      # introductions of random Wikipedia articles
+
 builder = IndexBuilder()
-index = builder.build(abstracts_path=arxiv_path, wiki_path=wiki_path)
-builder.save(index, path="./corpus_index.pkl")
-loaded = builder.load(path="./corpus_index.pkl")
+index = builder.build(abstracts_path=abstracts, wiki_path=wiki)
+builder.save(index, Path("corpus_index.json.gz"))
+
+estimator = CorpusFrequencyEstimator(index_path=Path("corpus_index.json.gz"))
+print(estimator.estimate("quantum computing"))       # log10(documents per million + 1)
 ```
 
-### Verify Citations
-Check citation accuracy against reference data:
+`estimate()` returns the value already on a log scale, while `SigmoidScalingLaw` takes the raw per-million value and applies the log itself. To pass an estimate on, use `10 ** estimate - 1`.
+
+Check one reference. This queries CrossRef and Semantic Scholar over the network:
 
 ```python
-from confabulation_scaling.oracle import CitationOracle
+from confabulation_scaling.oracle import ReferenceOracle
 
-oracle = CitationOracle()
-accuracy = oracle.verify(reference={"expected_citation": "Smith et al., 2021"})
+oracle = ReferenceOracle()
+score = oracle.verify({"title": "Scaling Laws for Neural Language Models", "year": 2020, "authors": ["Jared Kaplan"]})
+print(score)  # 0 to 1: 0.6 title similarity + 0.3 year match + 0.1 first-author surname similarity, best candidate
 ```
 
-### Fit and Predict Scaling Laws
-Calibrate a sigmoid model and forecast recall at new scales:
+## What is and is not measured
 
-```python
-from confabulation_scaling.sigmoid_fitter import SigmoidFitter
+Nothing here is measured on a real model. The repository holds no collected references, no recall scores, no corpus index and no results file. The tests (`pytest tests/`, after `pip install pytest`) use synthetic records and mocked network calls.
 
-fitter = SigmoidFitter()
-model = fitter.fit(records=[
-    {"param_count": 7e9, "doc_freq_raw": 50.0, "recall": 0.62},
-    {"param_count": 70e9, "doc_freq_raw": 50.0, "recall": 0.85},
-])
-prediction = fitter.predict(param_count=1e12, doc_freq_raw=75.0)
-prediction_ci = fitter.predict_with_ci(param_count=1e12, doc_freq_raw=75.0)
-```
+The project's paper (`paper/Confabulation-Scaling-Young2026.pdf`, source `paper/main.tex`) reports hallucination rates for 7B, 13B and 70B models on 50 topics and an R-squared of 0.89. No data, prompts, model-calling code or results file in the repository supports those numbers, and the paper describes the code differently from how it is written here (an oracle that wraps an LLM API and a maximum-likelihood fit, against a reference checker and a least-squares fit). They are not reproduced here.
 
-## Architecture
+## Reference
 
-The package follows a modular pipeline:
+| Class (module) | Method | What it does |
+|---|---|---|
+| `CorpusDownloader` (`data_downloader`) | `fetch_arxiv_abstracts(n=50000) -> Path` | Saves up to `n` abstracts, found by ten machine-learning search queries on Semantic Scholar |
+| | `fetch_wikipedia_sample(n=10000) -> Path` | Saves up to `n` random Wikipedia article introductions |
+| `IndexBuilder` (`index_builder`) | `build(abstracts_path, wiki_path) -> dict` | Documents per million for every one-word and two-word phrase |
+| | `save(index, path)`, `load(path) -> dict` | Gzipped JSON |
+| `CorpusFrequencyEstimator` (`corpus`) | `estimate(topic) -> float` | `log10(f + 1)` where `f` is the highest per-million value among the topic's words and word pairs; default index path `src/confabulation_scaling/data/index.json.gz` |
+| `ReferenceOracle` (`oracle`) | `verify(reference: dict) -> float` | Best match score over up to five CrossRef and five Semantic Scholar candidates; 0.0 for an empty title or no candidates |
+| `SigmoidScalingLaw` (`sigmoid_fitter`) | `fit(records) -> dict` | Least-squares fit with SciPy `curve_fit`; `alpha` and `beta` are constrained to be non-negative |
+| | `predict(param_count, doc_freq_raw) -> float` | Predicted recall |
+| | `predict_with_ci(param_count, doc_freq_raw, z_score=1.96) -> dict` | Prediction with `ci_lower` and `ci_upper` from the fit covariance |
 
-1. **`data_downloader`** — Fetch raw corpus data (arXiv, Wikipedia)
-2. **`index_builder`** — Build a frequency lookup index from corpus
-3. **`corpus`** — Query the index to estimate topic frequency
-4. **`oracle`** — Evaluate citation accuracy on test sets
-5. **`sigmoid_fitter`** — Fit joint scaling law and generate predictions
+## Background
 
-Data flows from raw downloads → indexed corpus → frequency estimates → empirical eval records → fitted sigmoid model → predictions.
+The repository does not name a single paper that it implements. Its own write-up is the paper above, and the [research page](https://automate-capture.github.io/confabulation-scaling/research/) cites scaling-law work (Kaplan et al., 2020; Hoffmann et al., 2022) as context.
 
-## API Reference
-
-### CorpusFrequencyEstimator
-```python
-estimate(topic: str) -> float
-```
-Returns log₁₀(document frequency per million + 1).
-
-### DataDownloader
-```python
-fetch_arxiv_abstracts(n: int = 50000) -> Path
-fetch_wikipedia_sample(n: int = 10000) -> Path
-```
-Download corpus samples to disk.
-
-### IndexBuilder
-```python
-build(abstracts_path: Path, wiki_path: Path) -> dict
-save(index: dict, path: Path) -> None
-load(path: Path) -> dict
-```
-Construct and persist frequency indices.
-
-### CitationOracle
-```python
-verify(reference: dict) -> float
-```
-Validate citation accuracy.
-
-### SigmoidFitter
-```python
-fit(records: list[dict]) -> dict
-predict(param_count: float, doc_freq_raw: float) -> float
-predict_with_ci(param_count: float, doc_freq_raw: float) -> dict
-```
-Fit sigmoid scaling law and predict recall with confidence intervals.
-
-## Research Background
-
-This work extends research on neural scaling laws (Hoffmann et al., 2022; Kaplan et al., 2020) to the domain of factual recall and citation accuracy. The core hypothesis—that LLM recall follows a predictable sigmoid relationship with both model capacity and training data frequency—is grounded in information-theoretic models of learning and memorization.
-
-## Testing
-
-Run the full test suite with pytest:
-
-```bash
-pytest tests/ -v
-```
-
-The package includes 999 tests covering data download, indexing, frequency estimation, oracle verification, and sigmoid fitting.
+This is one of the organisation's experimental implementations. Published code alone does not establish independent reproduction or production readiness.
 
 ## Contributing
 
-Contributions are welcome! Please open an issue or submit a pull request on [GitHub](https://github.com/Automate-Capture/confabulation-scaling).
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-MIT License — see LICENSE file for details.
+MIT. See [LICENSE](LICENSE).
